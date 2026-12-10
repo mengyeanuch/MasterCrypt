@@ -1,18 +1,3 @@
-"""Cryptographic primitives for MasterCrypt.
-
-This module owns *all* cryptography. It performs no file I/O and knows nothing
-about the UI. Everything here delegates to a maintained library:
-
-* Argon2id key derivation  -> ``argon2.low_level``
-* AES-256-GCM              -> ``cryptography.hazmat.primitives.ciphers.aead``
-* Randomness               -> ``secrets`` (OS CSPRNG)
-
-Design decisions referenced here are recorded in ``docs/DECISIONS.md``:
-D-01 (AES-GCM), D-02/D-03 (Argon2id), D-04 (nonce), D-05 (AAD).
-
-Rule: never hand-roll a primitive. Never reuse a nonce under the same key.
-"""
-
 from __future__ import annotations
 
 import json
@@ -46,9 +31,6 @@ DEFAULT_KDF_PARAMS = {
 KEY_LEN = 32     # AES-256
 SALT_LEN = 16    # bytes, random per vault
 NONCE_LEN = 12   # bytes, 96-bit GCM nonce, fresh per encryption
-
-#: Defensive bounds when reading parameters from a file we do not control.
-#: A hostile vault could otherwise ask us to allocate 40 GiB of RAM and hang.
 KDF_MIN_MEMORY = 8 * 1024          # 8 MiB
 KDF_MAX_MEMORY = 1024 * 1024       # 1 GiB
 KDF_MIN_ITERATIONS = 1
@@ -127,6 +109,8 @@ class KdfParams:
             raise ValueError("kdf iterations out of the allowed range")
         if not 1 <= values["parallelism"] <= KDF_MAX_PARALLELISM:
             raise ValueError("kdf parallelism out of the allowed range")
+        if values["memory"] > 256 * 1024 or values["memory"] * values["iterations"] > 1024 * 1024:
+            raise ValueError("kdf parameters exceed the interactive resource budget")
 
         return cls(**values)
 
@@ -165,6 +149,7 @@ def derive_key(password: str, salt: bytes, params: KdfParams) -> bytes:
         raise TypeError("password must be a string")
     if len(salt) != SALT_LEN:
         raise ValueError(f"salt must be {SALT_LEN} bytes")
+    KdfParams.from_dict(params.to_dict())
 
     # UTF-8 is the one encoding used everywhere in this project. If we ever
     # changed it, every existing vault would stop unlocking.
@@ -194,7 +179,7 @@ def benchmark_argon2id(password: str = "benchmark", runs: int = 3) -> list[dict]
     candidates = [
         ("OWASP minimum", 19456, 2, 1),
         ("OWASP alternative", 47104, 1, 1),
-        ("RFC 9106 first rec", 65536, 3, 4),
+        ("RFC 9106 second recommendation", 65536, 3, 4),
         ("selected", DEFAULT_KDF_PARAMS["memory"], DEFAULT_KDF_PARAMS["iterations"],
          DEFAULT_KDF_PARAMS["parallelism"]),
         ("heavier", 131072, 4, 1),

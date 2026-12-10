@@ -1,8 +1,3 @@
-"""Application entry point.
-
-Run with:  python src/main.py
-"""
-
 from __future__ import annotations
 
 import sys

@@ -1,11 +1,3 @@
-"""Secure password generation using the OS CSPRNG.
-
-Decision D-09 (randomness) and D-10 (selection strategy) in DECISIONS.md.
-
-Strategy: guarantee at least one character from every selected class, fill the
-rest from the combined pool, then shuffle with ``secrets.SystemRandom``.
-"""
-
 from __future__ import annotations
 
 import secrets
@@ -28,24 +20,7 @@ def generate_password(
     use_digits: bool = True,
     use_symbols: bool = True,
 ) -> str:
-    """Generate a random password satisfying the requested rules.
-
-    Args:
-        length: total characters, inclusive of every class.
-        use_lowercase: include ``a-z``.
-        use_uppercase: include ``A-Z``.
-        use_digits: include ``0-9``.
-        use_symbols: include punctuation.
-
-    Returns:
-        A password of exactly ``length`` characters containing at least one
-        character from each selected class.
-
-    Raises:
-        ValueError: if ``length`` is outside ``MIN_LENGTH..MAX_LENGTH``, if no
-            character class is selected, or if ``length`` is smaller than the
-            number of selected classes.
-    """
+    """Generate a password with at least one character from each enabled class."""
     if not MIN_LENGTH <= length <= MAX_LENGTH:
         raise ValueError(f"length must be between {MIN_LENGTH} and {MAX_LENGTH}")
 
@@ -66,10 +41,8 @@ def generate_password(
     if length < len(classes):
         raise ValueError("length is too small for the selected character classes")
 
-    # One guaranteed character per selected class.
     chars = [secrets.choice(pool) for pool in classes]
 
-    # Fill the remainder from the combined pool.
     combined = "".join(classes)
     chars.extend(secrets.choice(combined) for _ in range(length - len(chars)))
 
