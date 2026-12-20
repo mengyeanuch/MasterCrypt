@@ -1,3 +1,9 @@
+# Planning docs (only the public feature overview is tracked)
+docs/*
+!docs/MasterCrypt_overview.md
+
+# Local license draft; do not publish
+/LICENSE
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[codz]
@@ -151,6 +157,10 @@ activemq-data/
 
 # Environments
 .env
+.env.*
+!.env.example
+!.env.sample
+!.env.template
 .envrc
 .venv
 env/
@@ -221,3 +231,42 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Local editor and operating system files
+/.idea/
+/.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# Local vaults, interrupted vault writes, and test output
+*.mcvault
+.*.mcvault.*.tmp
+.*.mcvault.lock
+.test-tmp/
+
+# Import/export files that can contain real credentials
+*.kdbx
+*.kdb
+*.1pux
+*.pgp
+*.gpg
+*.csv
+*.p12
+*.pfx
+*.crx
+*.xpi
+browser/*.zip
+
+# Local tool and agent state
+.opencode/
+.claude/
+.aider*
+.continue/
+
+# Backup, merge, and editor leftovers
+*.bak
+*.orig
+*.rej
+*.swp
+*~

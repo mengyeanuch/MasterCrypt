@@ -1,0 +1,16 @@
+# MasterCrypt dependencies
+# Python 3.11+ (tested on 3.14.7)
+#
+# Versions pinned so a fresh clone installs exactly what was tested.
+
+# GUI
+PySide6==6.12.0
+
+# Cryptography: AES-256-GCM
+cryptography==50.0.2
+
+# Cryptography: Argon2id key derivation
+argon2-cffi==25.1.0
+
+# Tests
+pytest==9.2.0
