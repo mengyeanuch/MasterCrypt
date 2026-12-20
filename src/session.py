@@ -1,4 +1,4 @@
-"""Session-only quick unlock and inactivity policy,this file contains pure Python logic and does not import or depend on the user interface"""
+"""Session-only quick unlock and inactivity tracking."""
 
 from __future__ import annotations
 
@@ -90,13 +90,13 @@ class SessionUnlock:
 
 
 class Inactivity:
-    def __init__(self, minutes: int = 5):
+    def __init__(self, minutes: int = 2):
         self.set_minutes(minutes)
         self.last_activity = time.time()
 
     def set_minutes(self, minutes: int) -> None:
-        if minutes not in (1, 5, 10, 15):
-            raise ValueError("Choose 1, 5, 10, or 15 minutes.")
+        if minutes not in (1, 2, 5, 10, 15):
+            raise ValueError("Choose 1, 2, 5, 10, or 15 minutes.")
         self.seconds = minutes * 60
 
     def touch(self, now: float | None = None) -> None:

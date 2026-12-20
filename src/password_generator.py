@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import secrets
 import string
+import unicodedata
 
 MIN_LENGTH = 12
 MAX_LENGTH = 64
@@ -10,6 +11,33 @@ LOWERCASE = string.ascii_lowercase
 UPPERCASE = string.ascii_uppercase
 DIGITS = string.digits
 SYMBOLS = "!@#$%^&*()-_=+[]{};:,.?/"
+EXTENDED = "ÀÁÂÄÇÈÉÊËÌÍÎÏÑÒÓÔÖÙÚÛÜÝàáâäçèéêëìíîïñòóôöùúûüýÿ€£¥©®±×÷§µ"
+
+
+def character_pools(*, use_lowercase=True, use_uppercase=True, use_digits=True,
+                    use_symbols=True, extended=False, custom=None, exclude="") -> list[str]:
+    if custom is not None:
+        if any(unicodedata.category(char)[0] == "C" or char in "\r\n" for char in custom):
+            raise ValueError("Custom characters must be printable Unicode.")
+        candidates = [custom]
+    else:
+        candidates = [pool for pool, enabled in (
+            (LOWERCASE, use_lowercase), (UPPERCASE, use_uppercase), (DIGITS, use_digits),
+            (SYMBOLS, use_symbols), (EXTENDED, extended),
+        ) if enabled]
+    pools = ["".join(dict.fromkeys(char for char in pool if char not in exclude)) for pool in candidates]
+    if not pools or any(not pool for pool in pools):
+        raise ValueError("Each enabled character group needs at least one available character.")
+    return pools
+
+
+def generate_passphrase(words: list[str], count: int = 6, separator: str = "-") -> str:
+    pool = tuple(dict.fromkeys(words))
+    if not 4 <= count <= 12 or not 1024 <= len(pool) <= 100_000:
+        raise ValueError("Use 4–12 words and a list with 1,024–100,000 unique words.")
+    if any(not word or any(char.isspace() for char in word) for word in pool):
+        raise ValueError("The word list must contain one word per line.")
+    return separator.join(secrets.choice(pool) for _ in range(count))
 
 
 def generate_password(
@@ -19,24 +47,17 @@ def generate_password(
     use_uppercase: bool = True,
     use_digits: bool = True,
     use_symbols: bool = True,
+    extended: bool = False,
+    custom: str | None = None,
+    exclude: str = "",
 ) -> str:
     """Generate a password with at least one character from each enabled class."""
     if not MIN_LENGTH <= length <= MAX_LENGTH:
         raise ValueError(f"length must be between {MIN_LENGTH} and {MAX_LENGTH}")
 
-    classes = [
-        pool
-        for pool, enabled in (
-            (LOWERCASE, use_lowercase),
-            (UPPERCASE, use_uppercase),
-            (DIGITS, use_digits),
-            (SYMBOLS, use_symbols),
-        )
-        if enabled
-    ]
-
-    if not classes:
-        raise ValueError("select at least one character class")
+    classes = character_pools(use_lowercase=use_lowercase, use_uppercase=use_uppercase,
+                              use_digits=use_digits, use_symbols=use_symbols,
+                              extended=extended, custom=custom, exclude=exclude)
 
     if length < len(classes):
         raise ValueError("length is too small for the selected character classes")

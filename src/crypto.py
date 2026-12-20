@@ -10,62 +10,37 @@ from argon2.low_level import Type
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
-# --------------------------------------------------------------------------
-# Constants
-# --------------------------------------------------------------------------
+LEGACY_FORMAT_VERSION = 1
+CURRENT_FORMAT_VERSION = 2
 
-#: Vault format version written into the header.
-FORMAT_VERSION = 1
-
-#: Argon2id variant. ``Type.ID`` is the hybrid recommended by RFC 9106.
-#: Chosen in DECISIONS.md D-02.
 KDF_TYPE = "id"
-
-#: Defaults benchmarked on the target machine (DECISIONS.md D-03).
 DEFAULT_KDF_PARAMS = {
     "memory": 65536,      # KiB (64 MiB)
     "iterations": 3,      # time cost
     "parallelism": 1,     # lanes
 }
 
-KEY_LEN = 32     # AES-256
-SALT_LEN = 16    # bytes, random per vault
-NONCE_LEN = 12   # bytes, 96-bit GCM nonce, fresh per encryption
-KDF_MIN_MEMORY = 8 * 1024          # 8 MiB
-KDF_MAX_MEMORY = 1024 * 1024       # 1 GiB
+KEY_LEN = 32
+SALT_LEN = 16
+NONCE_LEN = 12
+KDF_MIN_MEMORY = 8 * 1024
+KDF_MAX_MEMORY = 1024 * 1024
 KDF_MIN_ITERATIONS = 1
 KDF_MAX_ITERATIONS = 64
 KDF_MAX_PARALLELISM = 16
 
 
-# --------------------------------------------------------------------------
-# Errors
-# --------------------------------------------------------------------------
-
 class CryptoError(Exception):
-    """Base class for cryptographic failures."""
+    pass
 
 
 class AuthenticationFailed(CryptoError):
-    """The tag did not verify: wrong password, or the data was tampered with.
+    """Wrong key or tampered data. The two cases are deliberately not distinguished."""
 
-    Deliberately does not distinguish the two cases (DECISIONS.md D-08), so the
-    error cannot be used as an oracle to tell "wrong password" from "altered
-    ciphertext".
-    """
-
-
-# --------------------------------------------------------------------------
-# Types
-# --------------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class KdfParams:
-    """Argon2id cost parameters, stored in the vault header.
-
-    Stored with the vault so parameters can be raised later without breaking
-    existing vaults: unlocking always uses the values recorded in the file.
-    """
+    """Argon2id cost parameters stored in the vault header."""
 
     memory: int = DEFAULT_KDF_PARAMS["memory"]
     iterations: int = DEFAULT_KDF_PARAMS["iterations"]
@@ -80,14 +55,7 @@ class KdfParams:
 
     @classmethod
     def from_dict(cls, data: dict) -> "KdfParams":
-        """Build from header data, validating types and ranges.
-
-        Why validate at all: this data comes from a file that an attacker may
-        control. Unchecked, ``memory=10**9`` would be a denial-of-service.
-
-        Raises:
-            ValueError: if a field is missing, non-integer, or out of range.
-        """
+        """Validate header values before using them for key derivation."""
         if not isinstance(data, dict):
             raise ValueError("kdf_parameters must be an object")
 
@@ -98,7 +66,7 @@ class KdfParams:
         values = {}
         for name in expected:
             raw = data[name]
-            # bool is a subclass of int in Python, so exclude it explicitly.
+            # bool is a subclass of int in Python.
             if isinstance(raw, bool) or not isinstance(raw, int):
                 raise ValueError(f"kdf parameter {name} must be an integer")
             values[name] = raw
@@ -115,49 +83,22 @@ class KdfParams:
         return cls(**values)
 
 
-# --------------------------------------------------------------------------
-# Key derivation
-# --------------------------------------------------------------------------
-
 def generate_salt() -> bytes:
-    """Return a fresh 16-byte salt from the OS CSPRNG (D-02, D-09).
-
-    The salt is not secret. Its job is to make the same password derive a
-    different key in every vault, which stops one precomputed table from
-    attacking many users at once.
-    """
+    """Return a fresh random salt."""
     return secrets.token_bytes(SALT_LEN)
 
 
 def derive_key(password: str, salt: bytes, params: KdfParams) -> bytes:
-    """Derive a 32-byte AES key with Argon2id.
-
-    Args:
-        password: the user's master password (never stored).
-        salt: the vault's salt, read from the header.
-        params: cost parameters, read from the header.
-
-    Returns:
-        32 raw key bytes.
-
-    Notes:
-        Uses ``hash_secret_raw``, which gives the raw key instead of the
-        PHC-formatted ``$argon2id$...`` string. The PHC string is for storing
-        password *hashes*; here we need key material for AES.
-    """
+    """Derive a 32-byte key from a password with Argon2id."""
     if not isinstance(password, str):
         raise TypeError("password must be a string")
     if len(salt) != SALT_LEN:
         raise ValueError(f"salt must be {SALT_LEN} bytes")
     KdfParams.from_dict(params.to_dict())
 
-    # UTF-8 is the one encoding used everywhere in this project. If we ever
-    # changed it, every existing vault would stop unlocking.
-    password_bytes = password.encode("utf-8")
-
     try:
         return argon2.low_level.hash_secret_raw(
-            secret=password_bytes,
+            secret=password.encode("utf-8"),
             salt=salt,
             time_cost=params.iterations,
             memory_cost=params.memory,
@@ -165,17 +106,12 @@ def derive_key(password: str, salt: bytes, params: KdfParams) -> bytes:
             hash_len=KEY_LEN,
             type=Type.ID,
         )
-    except Exception as exc:  # argon2 raises several low-level error types
+    except Exception as exc:
         raise CryptoError(f"key derivation failed: {exc}") from exc
 
 
 def benchmark_argon2id(password: str = "benchmark", runs: int = 3) -> list[dict]:
-    """Time candidate parameter sets on this machine (D-03).
-
-    Returns a list of ``{"label", "memory", "iterations", "parallelism", "seconds"}``
-    dicts with the best of ``runs`` per candidate. Used to justify the chosen
-    parameters in the report.
-    """
+    """Time candidate Argon2id settings on this machine."""
     candidates = [
         ("OWASP minimum", 19456, 2, 1),
         ("OWASP alternative", 47104, 1, 1),
@@ -215,38 +151,13 @@ def benchmark_argon2id(password: str = "benchmark", runs: int = 3) -> list[dict]
     return results
 
 
-# --------------------------------------------------------------------------
-# Encryption
-# --------------------------------------------------------------------------
-
 def canonical_aad(header: dict) -> bytes:
-    """Serialize the header to canonical bytes for use as GCM associated data.
-
-    Canonical form (D-05): UTF-8 of
-    ``json.dumps(header, sort_keys=True, separators=(",", ":"))``.
-
-    Why this matters: ``sort_keys`` removes dictionary-ordering differences and
-    the compact separators remove whitespace differences. Without both, the
-    same logical header could serialize to different bytes on encrypt vs
-    decrypt, and authentication would fail for a valid vault.
-
-    Raises:
-        TypeError: if the header is not JSON-serializable.
-    """
+    """Return stable JSON bytes for use as GCM associated data."""
     return json.dumps(header, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
 
 def encrypt(key: bytes, plaintext: bytes, aad: bytes) -> tuple[bytes, bytes]:
-    """Encrypt with AES-256-GCM.
-
-    Returns:
-        ``(nonce, ciphertext_with_tag)``. The ``cryptography`` ``AESGCM.encrypt``
-        returns ciphertext and tag concatenated, so store them together.
-
-    Requirement: a fresh random nonce is generated *inside* this function and
-    nowhere else (D-04). Concentrating nonce creation in one place makes it
-    easier to prove the "never reused under the same key" rule.
-    """
+    """Encrypt with AES-256-GCM and return (nonce, ciphertext with tag)."""
     if len(key) != KEY_LEN:
         raise ValueError(f"key must be {KEY_LEN} bytes")
 
@@ -256,15 +167,7 @@ def encrypt(key: bytes, plaintext: bytes, aad: bytes) -> tuple[bytes, bytes]:
 
 
 def decrypt(key: bytes, nonce: bytes, ciphertext: bytes, aad: bytes) -> bytes:
-    """Authenticate and decrypt with AES-256-GCM.
-
-    The tag is checked before any plaintext is returned, so a tampered vault
-    never yields bytes that could be parsed and trusted.
-
-    Raises:
-        AuthenticationFailed: if the tag does not verify, i.e. wrong password or
-            tampering. Callers must fail closed (D-08).
-    """
+    """Authenticate and decrypt AES-256-GCM data."""
     if len(key) != KEY_LEN:
         raise ValueError(f"key must be {KEY_LEN} bytes")
     if len(nonce) != NONCE_LEN:
@@ -273,6 +176,4 @@ def decrypt(key: bytes, nonce: bytes, ciphertext: bytes, aad: bytes) -> bytes:
     try:
         return AESGCM(key).decrypt(nonce, ciphertext, aad)
     except InvalidTag as exc:
-        # One error for both causes: wrong key and tampered data are
-        # indistinguishable to us, and telling them apart would leak information.
         raise AuthenticationFailed("authentication failed") from exc

@@ -1,5 +1,4 @@
-"""Windows Hello verifies user presence independently of vault key protection.CryptProtectMemory protects the retained session key.
-"""
+"""Windows Hello verification and Windows key protection helpers."""
 
 from __future__ import annotations
 
@@ -12,6 +11,16 @@ from contextlib import contextmanager
 
 class WindowsSecurityError(RuntimeError):
     pass
+
+
+def protect_window(window_id: int, enabled: bool) -> bool:
+    if sys.platform != "win32":
+        return False
+    function = ctypes.WinDLL("user32", use_last_error=True).SetWindowDisplayAffinity
+    function.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+    if not enabled:
+        return bool(function(window_id, 0))
+    return bool(function(window_id, 0x11) or function(window_id, 1))
 
 
 def protect_account_key(value: bytes, *, decrypt: bool = False) -> bytes:
