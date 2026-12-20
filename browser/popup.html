@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>MasterCrypt</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { width: 320px; margin: 0; padding: 16px; font: 14px system-ui, sans-serif; color: #171717; background: #fff; }
+    header { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+    .brand { display: flex; align-items: center; gap: 8px; }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: #a1a1aa; flex: none; }
+    .dot[data-state="connected"] { background: #16a34a; }
+    .dot[data-state="locked"] { background: #d97706; }
+    h1 { font-size: 15px; margin: 0; font-weight: 700; }
+    #connection { display: block; font-size: 11px; color: #71717a; margin-top: 1px; }
+    p { color: #52525b; line-height: 1.45; overflow-wrap: anywhere; }
+    button { font: inherit; cursor: pointer; color: inherit; }
+    button:focus-visible { outline: 2px solid #18181b; outline-offset: 2px; }
+    #redetect { border: 1px solid #e4e4e7; background: #fff; color: #3f3f46; padding: 5px 8px; border-radius: 5px; font-size: 12px; }
+    #redetect:hover { background: #f4f4f5; }
+    #connect, #unlock { width: 100%; padding: 9px; border: 0; border-radius: 6px; background: #18181b; color: white; }
+    #accounts { display: grid; gap: 6px; }
+    #accounts button { display: block; text-align: left; width: 100%; padding: 9px 11px; border: 1px solid #e4e4e7;
+      border-radius: 6px; background: #fff; overflow-wrap: anywhere; }
+    #accounts button:hover { background: #f4f4f5; }
+    #accounts small { display: block; margin-top: 2px; color: #71717a; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span id="indicator" class="dot" aria-hidden="true"></span>
+      <div>
+        <h1>MasterCrypt</h1>
+        <span id="connection" role="status">Checking…</span>
+      </div>
+    </div>
+    <button id="redetect" type="button">Redetect</button>
+  </header>
+  <p id="status" role="status">Looking for your vault…</p>
+  <button id="connect" type="button" hidden>Connect</button>
+  <button id="unlock" type="button" hidden>Unlock in MasterCrypt</button>
+  <div id="accounts" aria-label="Matching accounts"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

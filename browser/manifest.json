@@ -1,0 +1,7 @@
+{
+  "manifest_version": 3,
+  "name": "MasterCrypt",
+  "version": "0.1.0",
+  "permissions": ["activeTab", "scripting", "nativeMessaging", "storage"],
+  "action": {"default_popup": "popup.html"}
+}
