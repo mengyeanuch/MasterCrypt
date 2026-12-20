@@ -1,31 +1,35 @@
 from __future__ import annotations
 
-import copy
 import ctypes
 import hashlib
 import os
+import secrets
 import subprocess
 import sys
 from pathlib import Path
+from html import escape
 
 from PySide6.QtCore import (
-    QByteArray, QEvent, QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal,
+    QByteArray, QEvent, QMimeData, QObject, QRunnable, QSettings, Qt, QThreadPool, QTimer, Signal,
 )
 from PySide6.QtGui import QAction, QFontDatabase, QIcon, QKeySequence
 from PySide6.QtWidgets import (
     QApplication, QDialog, QFileDialog, QInputDialog,
     QListWidgetItem, QMainWindow, QMessageBox,
-    QPushButton, QStackedWidget, QTreeWidget, QTreeWidgetItem,
+    QPushButton, QStackedWidget, QTreeWidget, QTreeWidgetItem, QWidget,
 )
 
 from crypto import AuthenticationFailed, CryptoError
 from session import Inactivity, SessionUnlock
-from storage import backup_vault
 from ui.dialogs import ChangePasswordDialog, CreateVaultDialog, EntryDialog, GeneratorDialog, SecurityDialog
 from vault import Entry, Vault
-from windows_security import WindowsSecurityError, protect_account_key
+from windows_security import WindowsSecurityError, protect_account_key, protect_window
 
 from ui.theme import STYLE
+from ui.workflows import VaultWorkflows
+from browser_bridge import BrowserServer, socket_name
+
+CLIPBOARD_MARKER = "application/x-mastercrypt-copy"
 
 
 class JobSignals(QObject):
@@ -79,31 +83,44 @@ class FolderTree(QTreeWidget):
             item.setExpanded(True)
 
 
-class MainWindow(QMainWindow):
+class MainWindow(VaultWorkflows, QMainWindow):
     def __init__(self, *, preferences=None, register_events=True):
         super().__init__()
         self.setWindowTitle("MasterCrypt")
-        self.resize(1200, 800)
-        self.setMinimumSize(920, 600)
+        self.resize(1080, 720)
+        self.setMinimumSize(820, 560)
         self.vault: Vault | None = None
-        self.path: Path | None = None
         self.session = SessionUnlock()
+        self._session_authenticated = False
         self.preferences = preferences if preferences is not None else QSettings("MasterCrypt", "MasterCrypt")
-        minutes = self.preferences.value("lock_minutes", 5, type=int)
-        self.idle = Inactivity(minutes if minutes in (1, 5, 10, 15) else 5)
+        last_vault = self.preferences.value("last_vault", "", type=str)
+        self.path = Path(last_vault) if last_vault and Path(last_vault).is_file() else None
+        minutes = self.preferences.value("lock_minutes", 2, type=int)
+        self.idle = Inactivity(minutes if minutes in (1, 2, 5, 10, 15) else 2)
         self.epoch = 0
         self.jobs = set()
         self.dialogs = set()
         self.clipboard_value = None
+        self.capture_enabled = self.preferences.value("capture_enabled", True, type=bool)
+        self.capture_supported = False
+        self.browser_prompt_pending = False
+        self._browser_last_contact = None
+        self._browser_badge_view = None
         self.busy = False
         self.stack = QStackedWidget()
         self.setCentralWidget(self.stack)
         self._build_locked()
         self._build_vault()
+        self.browser_server = BrowserServer(self, self._browser_request)
+        if register_events and self.preferences.value("browser_enabled", False, type=bool):
+            self.browser_server.listen(socket_name())
         self._shortcuts()
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.check_timeout)
         self.timer.start(1000)
+        self.backup_timer = QTimer(self)
+        self.backup_timer.timeout.connect(self._automatic_backup)
+        self.backup_timer.start(60_000)
         self.clipboard_timer = QTimer(self)
         self.clipboard_timer.setSingleShot(True)
         self.clipboard_timer.timeout.connect(self.clear_clipboard)
@@ -172,6 +189,10 @@ class MainWindow(QMainWindow):
                     result.clear()
                 elif isinstance(result, tuple) and isinstance(result[0], SessionUnlock):
                     result[0].clear()
+                elif isinstance(result, tuple) and isinstance(result[0], Vault):
+                    result[0].lock()
+                    if len(result) > 1 and isinstance(result[1], SessionUnlock):
+                        result[1].clear()
                 return
             if error:
                 self._show_locked() if self.vault is None else None
@@ -184,10 +205,16 @@ class MainWindow(QMainWindow):
 
     def error(self, error):
         if isinstance(error, AuthenticationFailed):
-            message = "Could not authenticate. Check your password; the vault may also be damaged."
+            message = "Could not authenticate. Check your password or try a verified backup."
         else:
             message = str(error)
-        QMessageBox.warning(self, "MasterCrypt", message)
+        dialog = QMessageBox(self)
+        dialog.setIcon(QMessageBox.Icon.Warning)
+        dialog.setWindowTitle("MasterCrypt")
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        dialog.setText(message)
+        self._dialog(dialog)
+        dialog.deleteLater()
 
     def _dialog(self, dialog):
         self.dialogs.add(dialog)
@@ -210,8 +237,25 @@ class MainWindow(QMainWindow):
         dialog = CreateVaultDialog(self)
         if self._dialog(dialog):
             password = dialog.password.text()
+            pin = dialog.pin.text()
             self._switch_path(path)
-            self._run(lambda: Vault.create(path, password), self._opened)
+
+            def create():
+                vault = Vault.create(path, password)
+                session = SessionUnlock()
+                if pin:
+                    session.configure(vault.session_key(), pin=pin, hello=False)
+                return vault, session
+
+            def created(result):
+                vault, session = result
+                self.session = session
+                self.preferences.setValue("lock_minutes", 2)
+                self.preferences.sync()
+                self.idle.set_minutes(2)
+                self._opened(vault)
+
+            self._run(create, created)
         dialog.clear_sensitive()
         dialog.deleteLater()
 
@@ -260,6 +304,9 @@ class MainWindow(QMainWindow):
     def unlock_pin(self):
         if self.path is None or self.busy:
             return
+        if not self._session_authenticated or not self.session.pin_enabled:
+            self.error(ValueError("Unlock with your master password first."))
+            return
         pin = self.unlock_pin_field.text()
         self.unlock_pin_field.clear()
         self._run(lambda: Vault.open_with_key(self.path, self.session.unlock_pin(pin)), self._opened)
@@ -284,40 +331,45 @@ class MainWindow(QMainWindow):
 
     def _opened(self, vault):
         self.vault = vault
+        self._session_authenticated = True
         self.path = vault.path
+        self.preferences.setValue("last_vault", str(vault.path.resolve()))
         self.idle.touch()
         self.setWindowTitle(f"MasterCrypt — {self.path.name}")
         self.vault_name.setText(self.path.stem)
-        self.vault_name.setToolTip(self.path.name)
-        self.auto_lock_label.setText(f"Auto-lock after {self.idle.seconds // 60} min idle")
-        self.auto_lock_label.setVisible(True)
-        self.local_status.setVisible(True)
+        self.vault_name.setToolTip(f"<qt>{escape(self.path.name)}</qt>")
+        self.lock_control.setToolTip(f"Lock vault · Ctrl+L · Auto-lock after {self.idle.seconds // 60} min idle")
         self.search.clear()
         self.refresh_navigation()
         self.stack.setCurrentWidget(self.vault_page)
+        self._refresh_browser_status()
         self.statusBar().showMessage("Unlocked · changes save when confirmed", 5000)
 
     def _show_locked(self):
         self.stack.setCurrentWidget(self.locked_page)
         self.setWindowTitle("MasterCrypt — Locked")
-        self.lock_label.setText(f"Unlock {self.path.name}" if self.path else
-                                "Create a vault or open an existing encrypted file.")
-        self.lock_heading.setText("Unlock your vault" if self.path else "Welcome to MasterCrypt")
+        self.lock_label.setText(self.path.name if self.path else "")
+        self.lock_label.setVisible(self.path is not None)
+        self.lock_heading.setText("Unlock vault" if self.path else "MasterCrypt")
         self.create_vault_button.setVisible(self.path is None)
         self.open_vault_button.setVisible(self.path is None)
         self.other_vaults_button.setVisible(self.path is not None)
-        self.auto_lock_label.setVisible(self.path is not None and self.vault is not None)
-        self.local_status.setVisible(self.vault is not None)
         self.unlock_password.setVisible(self.path is not None)
         self.unlock_button.setVisible(self.path is not None)
-        self.unlock_pin_field.setVisible(self.path is not None and self.session.pin_enabled)
-        self.pin_button.setVisible(self.path is not None and self.session.pin_enabled)
+        self.unlock_pin_field.setVisible(self.path is not None and self._session_authenticated
+                                         and self.session.pin_enabled)
+        self.pin_button.setVisible(self.path is not None and self._session_authenticated
+                                   and self.session.pin_enabled)
         self.hello_button.setVisible(self.path is not None and
                                      bool(self.session.hello_enabled or self._available_saved_hello()))
+        if self.path:
+            self.unlock_password.setFocus()
+        self._refresh_browser_status()
 
     def lock_vault(self, checked=False, *, full=False, suspend_hello=True):
         self.epoch += 1
-        for menu in (self.group_menu, self.entry_menu, self.other_vaults_menu):
+        for menu in (self.group_menu, self.entry_menu, self.other_vaults_menu, self.tools_menu,
+                     self.vault_menu):
             menu.close()
         for dialog in list(self.dialogs):
             dialog.reject()
@@ -340,18 +392,30 @@ class MainWindow(QMainWindow):
         self.list_heading.setText("All Items")
         self.list_summary.clear()
         if full:
+            self._session_authenticated = False
             self.session.clear()
             if suspend_hello and self._saved_hello():
                 self.preferences.setValue(self._hello_setting() + "/suspended", True)
                 self.preferences.sync()
         self._show_locked()
+        self.backup_status.clear()
+        self._refresh_browser_status()
         self.statusBar().showMessage("Fully locked" if full else "Locked", 4000)
 
     def check_timeout(self):
         if self.vault and self.idle.expired():
             self.lock_vault()
+        self._refresh_browser_status()
 
     def eventFilter(self, watched, event):
+        if (event.type() == QEvent.Type.Show and isinstance(watched, QWidget)
+                and watched.isWindow() and (watched is self or self.isAncestorOf(watched))):
+            supported = protect_window(int(watched.winId()), self.capture_enabled)
+            if watched is self:
+                self.capture_supported = supported
+                self.capture_status.setText("Capture protection on" if supported and self.capture_enabled
+                                            else "Capture protection off" if not self.capture_enabled
+                                            else "Capture protection unavailable")
         if self.vault and event.type() in (QEvent.Type.KeyPress, QEvent.Type.MouseButtonPress,
                                           QEvent.Type.MouseMove, QEvent.Type.Wheel,
                                           QEvent.Type.ApplicationActivate):
@@ -462,12 +526,12 @@ class MainWindow(QMainWindow):
         self.details_stack.setCurrentIndex(0)
         self.detail_title.setText("Select a credential")
         self.detail_group.setText("Choose an item to view its details.")
-        self.detail_avatar.clear()
-        self.detail_membership.clear()
         self.favorite_button.setIcon(navigation_icon("star"))
         for field in self.detail_fields.values():
             field.clear()
         self.detail_notes.clear()
+        self.detail_times.clear()
+        self.detail_times.hide()
         self.detail_fields["password"].reveal_action.setChecked(False)
         for control in self.detail_controls:
             control.setEnabled(False)
@@ -479,12 +543,17 @@ class MainWindow(QMainWindow):
             return
         self.detail_title.setText(entry.title)
         self.detail_group.setText(self.vault.group_path(entry.group_id) if entry.group_id else "Ungrouped")
-        self.detail_membership.setText(self.detail_group.text())
-        self.detail_avatar.setText(entry.title[:1].upper())
         for name, field in self.detail_fields.items():
             field.setText(getattr(entry, name))
             field.setCursorPosition(0)
         self.detail_notes.setPlainText(entry.notes)
+        timestamps = []
+        if entry.created_at:
+            timestamps.append(f"Created {entry.created_at}")
+        if entry.modified_at:
+            timestamps.append(f"Modified {entry.modified_at}")
+        self.detail_times.setText("\n".join(timestamps))
+        self.detail_times.setVisible(bool(timestamps))
         self.favorite_button.setIcon(navigation_icon("star-filled" if entry.favorite else "star"))
         self.favorite_button.setToolTip("Remove from Favorites" if entry.favorite else "Add to Favorites")
         self.details_stack.setCurrentIndex(1)
@@ -494,14 +563,45 @@ class MainWindow(QMainWindow):
     def _change(self, operation):
         if not self.vault or self.busy:
             return
-        entries, groups = copy.deepcopy(self.vault.entries), copy.deepcopy(self.vault.groups)
+        vault = self.vault
+        previous = vault.snapshot()
         try:
             operation()
-            self.vault.save()
-        except (OSError, ValueError, KeyError, CryptoError, subprocess.SubprocessError) as exc:
-            self.vault.entries, self.vault.groups = entries, groups
+        except (ValueError, KeyError, CryptoError, OSError) as exc:
+            vault.restore_snapshot(previous)
             self.error(exc)
             return
+        while self.vault is vault:
+            try:
+                vault.save()
+                break
+            except (OSError, ValueError, CryptoError, subprocess.SubprocessError) as exc:
+                self.statusBar().showMessage("Unsaved changes")
+                self.error(exc)
+                if self.vault is not vault:
+                    return
+                action = self._choose("Save failed", "Your changes are still in memory.",
+                                      ["Retry save", "Save encrypted copy", "Discard changes"])
+                if self.vault is not vault:
+                    return
+                if action == "Retry save":
+                    continue
+                if action == "Save encrypted copy":
+                    name, _ = QFileDialog.getSaveFileName(self, "Save encrypted copy",
+                                                         "Recovered.mcvault", "Vault (*.mcvault)")
+                    if name and self.vault is vault:
+                        try:
+                            vault.save_copy(Path(name))
+                        except (OSError, ValueError, CryptoError) as exc:
+                            self.error(exc)
+                            continue
+                        self.statusBar().showMessage("Encrypted copy saved", 5000)
+                    elif self.vault is vault:
+                        continue
+                if self.vault is vault:
+                    vault.restore_snapshot(previous)
+                    self.statusBar().showMessage("Original vault unchanged", 5000)
+                return
         self.refresh_navigation()
         self.statusBar().showMessage("Saved", 3000)
         return True
@@ -540,7 +640,7 @@ class MainWindow(QMainWindow):
 
     def delete_entry(self):
         entry = self.selected_entry()
-        if entry and self._confirm("Delete credential?", f'Delete “{entry.title}”? This cannot be undone.'):
+        if entry and self._confirm("Delete credential?", f'Delete “{entry.title}”?'):
             self._change(lambda: self.vault.delete_entry(entry.id))
 
     def toggle_favorite(self):
@@ -552,12 +652,11 @@ class MainWindow(QMainWindow):
         dialog = QMessageBox(QMessageBox.Icon.Question, title, message,
                              QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No, self)
         dialog.setDefaultButton(QMessageBox.StandardButton.No)
-        self.dialogs.add(dialog)
-        try:
-            return dialog.exec() == QMessageBox.StandardButton.Yes and self.vault is not None
-        finally:
-            self.dialogs.discard(dialog)
-            dialog.deleteLater()
+        dialog.setTextFormat(Qt.TextFormat.PlainText)
+        self._dialog(dialog)
+        accepted = dialog.result() == QMessageBox.StandardButton.Yes and self.vault is not None
+        dialog.deleteLater()
+        return accepted
 
     def _group_name_dialog(self, title, initial=""):
         dialog = QInputDialog(self)
@@ -616,26 +715,38 @@ class MainWindow(QMainWindow):
     def _copy_value(self, value):
         if self.vault is None:
             return
-        QApplication.clipboard().setText(value)
-        self.clipboard_value = value
-        self.clipboard_timer.start(30_000)
-        self.statusBar().showMessage("Copied · clipboard clears in 30 seconds", 4000)
+        marker = secrets.token_bytes(16)
+        data = QMimeData()
+        data.setText(value)
+        data.setData(CLIPBOARD_MARKER, QByteArray(marker))
+        QApplication.clipboard().setMimeData(data)
+        self.clipboard_value = marker
+        seconds = self.preferences.value("clipboard_seconds", 30, type=int)
+        self.clipboard_timer.start(seconds * 1000)
+        self.statusBar().showMessage(f"Copied · clipboard clears in {seconds} seconds", 4000)
 
     def clear_clipboard(self):
         self.clipboard_timer.stop()
-        if self.clipboard_value is not None and QApplication.clipboard().text() == self.clipboard_value:
+        data = QApplication.clipboard().mimeData()
+        if self.clipboard_value is not None and data and data.data(CLIPBOARD_MARKER) == self.clipboard_value:
             QApplication.clipboard().clear()
         self.clipboard_value = None
 
     def backup(self):
         if not self.vault or self.busy:
             return
-        path = self.path
-        name, _ = QFileDialog.getSaveFileName(self, "Export encrypted backup", "Backup.mcvault",
-                                            "MasterCrypt vault (*.mcvault)")
-        if name and self.vault:
-            self._run(lambda: backup_vault(path, Path(name)),
-                      lambda _: self.statusBar().showMessage("Encrypted backup saved", 4000))
+        def save_backup(vault, _):
+            name, _ = QFileDialog.getSaveFileName(self, "Export encrypted backup", "Backup.mcvault",
+                                                 "MasterCrypt vault (*.mcvault)")
+            if name and self.vault is vault:
+                try:
+                    vault.backup(Path(name))
+                except (OSError, ValueError, CryptoError) as exc:
+                    self.error(exc)
+                    return
+                self.statusBar().showMessage("Encrypted backup saved", 4000)
+
+        self._authorize("Export encrypted backup", save_backup)
 
     def security_settings(self):
         if not self.vault or self.busy:
@@ -692,14 +803,11 @@ class MainWindow(QMainWindow):
                 self.preferences.setValue(setting + "/key", QByteArray(saved_key))
             self._save_timeout(minutes)
 
-        if method == "off" and dialog.initial_method == "off":
-            self._save_timeout(minutes)
-        else:
-            self._run(configure, configured)
+        self._run(configure, configured)
 
     def _save_timeout(self, minutes):
         self.idle.set_minutes(minutes)
-        self.auto_lock_label.setText(f"Auto-lock after {minutes} min idle")
+        self.lock_control.setToolTip(f"Lock vault · Ctrl+L · Auto-lock after {minutes} min idle")
         self.preferences.setValue("lock_minutes", minutes)
         self.preferences.sync()
         if self.preferences.status() == QSettings.Status.NoError:
@@ -716,6 +824,10 @@ class MainWindow(QMainWindow):
         dialog.clear_sensitive()
         dialog.deleteLater()
         if not accepted or not self.vault:
+            return
+        if not self._confirm("Change master password",
+                             "This changes the password protecting the current vault. Older backups "
+                             "retain their previous password and encryption key. Continue?"):
             return
         try:
             self.vault.change_password(current, new)
@@ -760,6 +872,7 @@ class MainWindow(QMainWindow):
             library.WTSUnRegisterSessionNotification.argtypes = [ctypes.c_void_p]
             library.WTSUnRegisterSessionNotification(int(self.winId()))
         QApplication.instance().removeEventFilter(self)
+        self.browser_server.close()
         super().closeEvent(event)
 
 

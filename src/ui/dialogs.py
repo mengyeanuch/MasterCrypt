@@ -1,4 +1,4 @@
-"""Forms collect input; the main window coordinates vault operations."""
+"""Dialogs for vault creation, credential editing, generation, and settings."""
 
 from __future__ import annotations
 import re
@@ -7,12 +7,13 @@ from pathlib import Path
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
-    QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QHBoxLayout,
+    QButtonGroup, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton, QRadioButton, QSlider, QTextEdit,
     QToolButton, QVBoxLayout,
 )
 
-from password_generator import generate_password
+from password_generator import character_pools, generate_passphrase, generate_password
+import storage
 from vault import Entry
 
 
@@ -80,20 +81,33 @@ class CreateVaultDialog(FormDialog):
     def __init__(self, parent=None):
         super().__init__("Create a vault", parent)
         note = QLabel("Choose a long, unique master password. There is no password reset.\n"
-                      "Keep an encrypted backup of your vault file.")
+                      "Keep an encrypted backup of your vault file.\n"
+                      "The vault locks after 2 minutes idle. Optionally set a PIN for session locks.")
         note.setWordWrap(True)
-        self.layout.insertWidget(0, note)
+        self.layout.insertWidget(1, note)
         self.password = password_field("A long passphrase is a good choice")
         self.confirm = password_field("Enter it again")
+        self.pin = password_field("Optional 6–12 digit PIN")
+        self.confirm_pin = password_field("Re-enter PIN")
         self.form.addRow("Master password", self.password)
         self.form.addRow("Confirm password", self.confirm)
+        self.form.addRow("Session PIN (optional)", self.pin)
+        self.form.addRow("Confirm PIN", self.confirm_pin)
         self.finish()
 
     def accept(self) -> None:
+        pin = self.pin.text()
         if not self.password.text():
             self.error("Enter a master password.")
         elif self.password.text() != self.confirm.text():
             self.error("The passwords do not match.")
+        elif pin or self.confirm_pin.text():
+            if not re.fullmatch(r"[0-9]{6,12}", pin):
+                self.error("Use 6–12 digits for the app PIN, or leave it blank.")
+            elif pin != self.confirm_pin.text():
+                self.error("The PINs do not match.")
+            else:
+                super().accept()
         else:
             super().accept()
 
@@ -136,6 +150,14 @@ class GeneratorDialog(FormDialog):
         self.form.addRow(self.length_label)
         self.form.addRow(length_row)
         self.form.addRow(options)
+        self.extended = QCheckBox("Include extended Unicode characters")
+        self.preview = QLineEdit()
+        self.preview.setReadOnly(True)
+        self.form.addRow(self.extended)
+        self.form.addRow("Available characters", self.preview)
+        wordlist = QPushButton("Generate six words from a UTF-8 word list")
+        wordlist.clicked.connect(self.words)
+        self.form.addRow(wordlist)
         self.hint = QLabel()
         self.hint.setWordWrap(True)
         self.hint.hide()
@@ -152,6 +174,7 @@ class GeneratorDialog(FormDialog):
         self.length.valueChanged.connect(self.generate)
         for field in self.classes.values():
             field.toggled.connect(self.generate)
+        self.extended.toggled.connect(self.generate)
         self.finish()
         self.generate()
 
@@ -159,16 +182,32 @@ class GeneratorDialog(FormDialog):
         self.copy.setText("Copy")
         self.length_label.setText(f"Length · {self.length.value()} characters")
         try:
-            self.output.setText(generate_password(
-                self.length.value(), **{f"use_{key}": field.isChecked()
-                                        for key, field in self.classes.items()}))
+            options = {f"use_{key}": field.isChecked() for key, field in self.classes.items()}
+            options.update(extended=self.extended.isChecked())
+            self.preview.setText("".join(character_pools(**options)))
+            self.output.setText(generate_password(self.length.value(), **options))
         except ValueError as exc:
+            self.preview.clear()
             self.output.clear()
             self.hint.setText(str(exc))
         usable = bool(self.output.text())
         self.copy.setEnabled(usable)
         self.use_password.setEnabled(usable)
         self.hint.setVisible(not usable)
+
+    def words(self):
+        name, _ = QFileDialog.getOpenFileName(self, "Open word list", "", "Text files (*.txt)")
+        if not name or not self.isVisible():
+            return
+        try:
+            words = storage.read_bounded(Path(name)).decode("utf-8-sig").splitlines()
+            self.output.setText(generate_passphrase(words))
+        except (ValueError, OSError) as exc:
+            self.error(str(exc))
+            return
+        self.copy.setEnabled(True)
+        self.use_password.setEnabled(True)
+        self.hint.hide()
 
     def accept(self) -> None:
         if self.output.text():
@@ -179,8 +218,28 @@ class EntryDialog(FormDialog):
     def __init__(self, groups, entry: Entry | None = None, parent=None, *, copy_password=None):
         super().__init__("Edit credential" if entry else "Add credential", parent)
         self.copy_password = copy_password
+        self.generator_rules = dict(entry.generator_rules) if entry else {}
+        self.tags = list(entry.tags) if entry else []
+        self.custom_fields = dict(entry.custom_fields) if entry else {}
+        self.attachments = dict(entry.attachments) if entry else {}
         self.fields = {}
-        for key, label in (("title", "Title"), ("username", "Username / email"),
+        title = QLineEdit(entry.title if entry else "")
+        self.fields["title"] = title
+        self.favorite = QPushButton()
+        self.favorite.setObjectName("quiet")
+        self.favorite.setCheckable(True)
+        self.favorite.setFixedSize(34, 34)
+        self.favorite.setAccessibleName("Favorite")
+        self.favorite.setToolTip("Add to Favorites")
+        self.favorite.setIcon(_icon("star"))
+        self.favorite.toggled.connect(self._favorite_changed)
+        self.favorite.setChecked(entry.favorite if entry else False)
+        title_row = QHBoxLayout()
+        title_row.setSpacing(6)
+        title_row.addWidget(title, 1)
+        title_row.addWidget(self.favorite)
+        self.form.addRow("Title", title_row)
+        for key, label in (("username", "Username / email"),
                            ("password", "Password"), ("url", "Website URL")):
             field = password_field() if key == "password" else QLineEdit()
             field.setText(getattr(entry, key, ""))
@@ -211,20 +270,22 @@ class EntryDialog(FormDialog):
         if entry:
             self.group.setCurrentIndex(max(0, self.group.findData(entry.group_id)))
         self.form.addRow("Group", self.group)
-        self.favorite = QPushButton("Favorite")
-        self.favorite.setObjectName("quiet")
-        self.favorite.setCheckable(True)
-        self.favorite.toggled.connect(lambda checked: self.favorite.setIcon(
-            _icon("star-filled" if checked else "star")))
-        self.favorite.setIcon(_icon("star"))
-        self.favorite.setChecked(entry.favorite if entry else False)
-        self.form.addRow(self.favorite)
         self.notes = QTextEdit()
         self.notes.setAcceptRichText(False)
         self.notes.setPlainText(entry.notes if entry else "")
         self.notes.setMaximumHeight(110)
         self.form.addRow("Notes", self.notes)
         self.finish()
+        self._favorite_changed(self.favorite.isChecked())
+
+    def _favorite_changed(self, checked):
+        self.favorite.setIcon(_icon("star-filled" if checked else "star"))
+        self.favorite.setToolTip("Remove from Favorites" if checked else "Add to Favorites")
+
+    def clear_sensitive(self):
+        super().clear_sensitive()
+        self.attachments.clear()
+        self.generator_rules.clear()
 
     def generate(self) -> None:
         dialog = GeneratorDialog(self, copy_password=self.copy_password)
@@ -236,13 +297,21 @@ class EntryDialog(FormDialog):
     def values(self) -> dict:
         return {**{name: field.text() for name, field in self.fields.items()},
                 "notes": self.notes.toPlainText(), "group_id": self.group.currentData(),
-                "favorite": self.favorite.isChecked()}
+                "favorite": self.favorite.isChecked(),
+                "tags": list(self.tags),
+                "custom_fields": dict(self.custom_fields),
+                "attachments": self.attachments.copy(), "generator_rules": self.generator_rules.copy()}
 
     def accept(self) -> None:
         if not self.fields["title"].text().strip():
             self.error("Give this credential a title.")
         else:
-            super().accept()
+            try:
+                Entry.from_dict(Entry(**self.values()).to_dict())
+            except ValueError:
+                self.error("Check the credential fields and try again.")
+            else:
+                super().accept()
 
 
 class SecurityDialog(FormDialog):
@@ -253,7 +322,7 @@ class SecurityDialog(FormDialog):
         self.form.addRow(QLabel("Lock after inactivity"))
         durations = QHBoxLayout()
         self.timeout_group = QButtonGroup(self)
-        for value in (1, 5, 10, 15):
+        for value in (1, 2, 5, 10, 15):
             option = QPushButton(f"{value} min")
             option.setCheckable(True)
             option.setObjectName("duration")
@@ -321,7 +390,6 @@ class SecurityDialog(FormDialog):
         self.form.setRowVisible(self.hello_duration, hello)
         self.form.setRowVisible(self.risk, pin or hello)
         self.form.setRowVisible(self.consent, pin or hello)
-        self.form.setRowVisible(self.master, pin or hello or self.initial_method != "off")
         if not pin:
             self.pin.clear()
             self.confirm_pin.clear()
@@ -347,7 +415,7 @@ class SecurityDialog(FormDialog):
             self.error("Use 6–12 digits for the app PIN.")
         elif self.method == "pin" and self.pin.text() != self.confirm_pin.text():
             self.error("The PINs do not match.")
-        elif (self.method != "off" or self.initial_method != "off") and not self.master.text():
+        elif not self.master.text():
             self.error("Confirm your master password.")
         else:
             super().accept()
@@ -374,5 +442,20 @@ class ChangePasswordDialog(FormDialog):
             self.error("The new passwords do not match.")
         elif self.current.text() == self.new.text():
             self.error("Choose a different master password.")
+        else:
+            super().accept()
+
+
+class PasswordPromptDialog(FormDialog):
+    def __init__(self, title, label, parent=None):
+        super().__init__(title, parent)
+        self.password = password_field()
+        self.password.setAccessibleName(label)
+        self.form.addRow(label, self.password)
+        self.finish()
+
+    def accept(self):
+        if not self.password.text():
+            self.error("Enter a value to continue.")
         else:
             super().accept()
