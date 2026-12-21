@@ -12,6 +12,7 @@ from pathlib import Path
 
 import crypto
 import storage
+from password_policy import validate_master_password
 
 
 class VaultLockedError(RuntimeError):
@@ -117,8 +118,7 @@ class Vault:
 
     @classmethod
     def create(cls, path: Path, password: str) -> Vault:
-        if not password:
-            raise ValueError("Choose a master password.")
+        validate_master_password(password)
         key = secrets.token_bytes(crypto.KEY_LEN)
         header = cls._wrap(key, password, crypto.KdfParams())
         vault = cls(path, header, [], key)
@@ -241,6 +241,7 @@ class Vault:
     def change_password(self, current: str, new: str) -> None:
         if not new or current == new:
             raise ValueError("Choose a different master password.")
+        validate_master_password(new)
         self._reprotect(current, new)
 
     def rotate_key(self, password: str) -> None:

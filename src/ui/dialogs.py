@@ -13,6 +13,9 @@ from PySide6.QtWidgets import (
 )
 
 from password_generator import character_pools, generate_passphrase, generate_password
+from password_policy import (
+    MIN_MASTER_PASSWORD_LENGTH, RECOMMENDED_MASTER_PASSWORD_LENGTH, validate_master_password,
+)
 import storage
 from vault import Entry
 
@@ -80,9 +83,13 @@ class FormDialog(QDialog):
 class CreateVaultDialog(FormDialog):
     def __init__(self, parent=None):
         super().__init__("Create a vault", parent)
-        note = QLabel("Choose a long, unique master password. There is no password reset.\n"
-                      "Keep an encrypted backup of your vault file.\n"
-                      "The vault locks after 2 minutes idle. Optionally set a PIN for session locks.")
+        note = QLabel(
+            f"Choose a strong, unique master password ({MIN_MASTER_PASSWORD_LENGTH}+ characters; "
+            f"{RECOMMENDED_MASTER_PASSWORD_LENGTH}+ or a passphrase is recommended). "
+            "There is no password reset.\n"
+            "Keep an encrypted backup of your vault file.\n"
+            "The vault locks after 2 minutes idle. Optionally set a PIN for session locks."
+        )
         note.setWordWrap(True)
         self.layout.insertWidget(1, note)
         self.password = password_field("A long passphrase is a good choice")
@@ -97,9 +104,13 @@ class CreateVaultDialog(FormDialog):
 
     def accept(self) -> None:
         pin = self.pin.text()
-        if not self.password.text():
-            self.error("Enter a master password.")
-        elif self.password.text() != self.confirm.text():
+        password = self.password.text()
+        try:
+            validate_master_password(password)
+        except ValueError as exc:
+            self.error(str(exc))
+            return
+        if password != self.confirm.text():
             self.error("The passwords do not match.")
         elif pin or self.confirm_pin.text():
             if not re.fullmatch(r"[0-9]{6,12}", pin):
@@ -430,7 +441,9 @@ class ChangePasswordDialog(FormDialog):
         self.form.addRow("Current password", self.current)
         self.form.addRow("New password", self.new)
         self.form.addRow("Confirm new password", self.confirm)
-        notice = QLabel("This resets quick unlock. Existing backups keep their original password.")
+        notice = QLabel(f"Use at least {MIN_MASTER_PASSWORD_LENGTH} characters "
+                        f"({RECOMMENDED_MASTER_PASSWORD_LENGTH}+ or a passphrase is recommended). "
+                        "This resets quick unlock. Existing backups keep their original password.")
         notice.setWordWrap(True)
         self.form.addRow(notice)
         self.finish()
@@ -443,7 +456,12 @@ class ChangePasswordDialog(FormDialog):
         elif self.current.text() == self.new.text():
             self.error("Choose a different master password.")
         else:
-            super().accept()
+            try:
+                validate_master_password(self.new.text())
+            except ValueError as exc:
+                self.error(str(exc))
+            else:
+                super().accept()
 
 
 class PasswordPromptDialog(FormDialog):

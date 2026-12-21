@@ -17,7 +17,7 @@ from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QFileDialog
 from browser_bridge import token_digest
 from session import SessionUnlock
 from ui.dialogs import (
-    CreateVaultDialog, EntryDialog, PasswordPromptDialog, SecurityDialog,
+    ChangePasswordDialog, CreateVaultDialog, EntryDialog, PasswordPromptDialog, SecurityDialog,
 )
 from ui.main_window import MainWindow, STYLE
 from vault import Entry, Vault
@@ -550,3 +550,43 @@ def test_create_vault_dialog_validates_optional_pin(window, monkeypatch):
     assert dialog.result() == QDialog.DialogCode.Accepted
     dialog.clear_sensitive()
     dialog.deleteLater()
+
+
+def test_create_vault_dialog_enforces_strong_master_password(window, monkeypatch):
+    dialog = CreateVaultDialog(window)
+    errors = []
+    monkeypatch.setattr(dialog, "error", errors.append)
+    dialog.password.setText("short")
+    dialog.confirm.setText("short")
+    dialog.accept()
+    assert errors and dialog.result() != QDialog.DialogCode.Accepted
+    dialog.password.setText("Password123!")
+    dialog.confirm.setText("Password123!")
+    dialog.accept()
+    assert len(errors) == 2 and dialog.result() != QDialog.DialogCode.Accepted
+    dialog.password.setText(PASSWORD)
+    dialog.confirm.setText(PASSWORD)
+    dialog.accept()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    dialog.clear_sensitive()
+    dialog.deleteLater()
+
+
+def test_change_password_dialog_enforces_strong_new_password(window, monkeypatch):
+    dialog = ChangePasswordDialog(window)
+    errors = []
+    monkeypatch.setattr(dialog, "error", errors.append)
+    dialog.current.setText(PASSWORD)
+    dialog.new.setText("short")
+    dialog.confirm.setText("short")
+    dialog.accept()
+    assert errors and dialog.result() != QDialog.DialogCode.Accepted
+    dialog.new.setText("a different strong master passphrase")
+    dialog.confirm.setText("a different strong master passphrase")
+    dialog.accept()
+    assert dialog.result() == QDialog.DialogCode.Accepted
+    dialog.clear_sensitive()
+    dialog.deleteLater()
+
+
+

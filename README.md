@@ -44,7 +44,8 @@ and pytest.
 ## Quick Start
 
 1. Choose **Create vault…** and select a new `.mcvault` file.
-2. Use a long, unique master password. It cannot be reset.
+2. Use a strong, unique master password. It must be at least 12 characters; 16+ or a
+   passphrase is recommended. It cannot be reset.
 3. Choose **New entry** and enter a title, username, password, and optional URL.
 4. Press **Save**.
 5. Use **Lock** or `Ctrl+L` when finished.
@@ -54,6 +55,8 @@ and pytest.
 ### Vault
 
 - Create and open encrypted vaults with a master password.
+- Enforce a strong master password policy: at least 12 characters, or 16+ characters /
+  a passphrase for lowercase-only choices, with common and repetitive passwords rejected.
 - Native v2 vaults wrap a random data key with an Argon2id-derived key.
 - Older v1 vaults remain readable and upgrade after a verified backup when the master
   password is changed.
@@ -151,7 +154,7 @@ SHA-256 digest. It does not download or install updates.
 python -m pytest
 ```
 
-The suite currently has 124 tests. CI also runs the JavaScript syntax check, `pip-audit`,
+The suite currently has 145 tests. CI also runs the JavaScript syntax check, `pip-audit`,
 and `gitleaks` through `.github/workflows/verify.yml`.
 
 If pytest cannot access its temporary or cache directory:
